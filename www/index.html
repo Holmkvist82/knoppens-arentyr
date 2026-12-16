@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#7ec8e3">
+<title>Knoppens Äventyr</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #141a33;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none; -webkit-user-select: none;
+    font-family: system-ui, -apple-system, sans-serif;
+  }
+  #game { display: block; width: 100vw; height: 100vh; }
+
+  .touchpad {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between;
+    padding: 0 4% calc(14px + env(safe-area-inset-bottom));
+    pointer-events: none; z-index: 10;
+  }
+  .pad-group { display: flex; gap: 14px; pointer-events: auto; }
+  .tbtn {
+    width: 74px; height: 74px;
+    border-radius: 50%;
+    border: 0;
+    background: rgba(255,255,255,.14);
+    color: rgba(255,255,255,.85);
+    font-size: 26px; font-weight: 900;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(2px);
+    touch-action: none;
+    transition: background .08s, transform .08s;
+  }
+  .tbtn:active, .tbtn.hold { background: rgba(255,255,255,.34); transform: scale(.93); }
+  .tbtn.jump { width: 92px; height: 92px; font-size: 15px; letter-spacing: 1px; }
+
+  #rotate-hint {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,.45); color: #fff; font-size: 12px; font-weight: 600;
+    padding: 6px 14px; border-radius: 999px; z-index: 20; opacity: 0;
+    transition: opacity .5s; pointer-events: none;
+  }
+  #rotate-hint.show { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="touchpad">
+  <div class="pad-group">
+    <button class="tbtn" id="btnL" aria-label="Vänster">◀</button>
+    <button class="tbtn" id="btnR" aria-label="Höger">▶</button>
+  </div>
+  <div class="pad-group">
+    <button class="tbtn jump" id="btnJ" aria-label="Hoppa">HOPPA</button>
+  </div>
+</div>
+<div id="rotate-hint">💡 Vänd telefonen liggande för bredare vy</div>
+
+<script>
+"use strict";
+window.__errors = [];
+window.onerror = function (msg, src, line, col) { window.__errors.push(msg + " @" + line + ":" + col); };
+
+(function () {
+
+  // ================= CANVAS =================
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var W = 0, H = 0, DPR = 1, SCALE = 1;
+  var VIEW_H = 620; // fasta världshöjden i enheter
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+    canvas.style.width = W + "px"; canvas.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    SCALE = H / VIEW_H;
+    var hint = document.getElementById("rotate-hint");
+    hint.classList.toggle("show", H > W * 1.3);
+  }
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", function () { setTimeout(resize, 250); });
+
+  // ================= LJUD =================
+  var actx = null;
+  function audio() {
+    if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    if (actx && actx.state === "suspended") actx.resume();
+    return actx;
+  }
+  function tone(f, dur, type, vol, slideTo, delay) {
+    var a = audio(); if (!a) return;
+    var t0 = a.currentTime + (delay || 0);
+    var o = a.createOscillator(), g = a.createGain();
+    o.type = type || "sine"; o.frequency.setValueAtTime(f, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t0 + dur);
+    g.gain.setValueAtTime(vol || 0.1, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(a.destination);
+    o.start(t0); o.stop(t0 + dur);
+  }
+  function sJump()  { tone(330, .16, "square", .07, 560); }
+  function sSeed() { tone(880, .09, "sine", .12, 1500); }
+  function sStomp(){ tone(180, .12, "square", .12, 90); tone(520, .1, "square", .08, 260, .05); }
+  function sHurt() { tone(220, .25, "sawtooth", .12, 90); }
+  function sGoal() { tone(523,.12,"square",.08); tone(659,.12,"square",.08,.11); tone(784,.12,"square",.08,.22); tone(1047,.22,"square",.09,.33); }
+
+  // ================= INPUT =================
+  var input = { left: false, right: false, jump: false, jumpPressed: false };
+  var kb = { left: false, right: false, jump: false };
+
+  function bindBtn(id, name) {
+    var el = document.getElementById(id);
+    function down(e) { e.preventDefault(); input[name] = true; if (name === "jump") input.jumpPressed = true; el.classList.add("hold"); audio(); }
+    function up(e) { e.preventDefault(); input[name] = false; el.classList.remove("hold"); }
+    el.addEventListener("pointerdown", down);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+    el.addEventListener("pointerleave", up);
+  }
+  bindBtn("btnL", "left");
+  bindBtn("btnR", "right");
+  bindBtn("btnJ", "jump");
+
+  window.addEventListener("keydown", function (e) {
+    if (["ArrowLeft","ArrowRight","ArrowUp","Space","KeyA","KeyD","KeyW"].indexOf(e.code) >= 0) e.preventDefault();
+    if (e.code === "ArrowLeft" || e.code === "KeyA") kb.left = true;
+    if (e.code === "ArrowRight" || e.code === "KeyD") kb.right = true;
+    if (e.code === "ArrowUp" || e.code === "Space" || e.code === "KeyW") {
+      if (!kb.jump) input.jumpPressed = true;
+      kb.jump = true;
+    }
+    audio();
+  });
+  window.addEventListener("keyup", function (e) {
+    if (e.code === "ArrowLeft" || e.code === "KeyA") kb.left = false;
+    if (e.code === "ArrowRight" || e.code === "KeyD") kb.right = false;
+    if (e.code === "ArrowUp" || e.code === "Space" || e.code === "KeyW") kb.jump = false;
+  });
+
+  // ================= NIVÅER =================
+  // Plattform: [x, y, w, h, sort] sort: 0=mark, 1=jordnivå-lådan, 2=blad/planka
+  // Fiende: [x, y, patrolW]  Frö: [x, y]  Mål: [x, y]
+  var LEVELS = [
+    { name: "Växthuset", sky: ["#aee3f5", "#d8f0d3"], hills: "#79b47a", plat: ["#6d4c41", "#8bc34a"], width: 2600,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 900, 60, 0], [1050, 560, 600, 60, 0], [1800, 560, 800, 60, 0],
+        [500, 460, 120, 20, 2], [950, 440, 120, 20, 2], [1230, 430, 140, 20, 2], [1520, 455, 120, 20, 2]
+      ],
+      enemies: [[2100, 522, 220]],
+      seeds: [[320, 430], [555, 410], [700, 515], [1005, 390], [1290, 380], [1580, 405], [1900, 505], [2300, 505]],
+      goal: [2470, 500] },
+
+    { name: "Ängen", sky: ["#ffd89b", "#bce6a0"], hills: "#8cc084", plat: ["#7a5c50", "#9ccc65"], width: 2900,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 700, 60, 0], [850, 560, 500, 60, 0], [1500, 560, 600, 60, 0], [2250, 560, 650, 60, 0],
+        [760, 470, 90, 20, 2], [1410, 455, 90, 20, 2], [2160, 450, 90, 20, 2],
+        [400, 430, 110, 20, 2], [1000, 400, 110, 20, 2], [1700, 410, 120, 20, 2]
+      ],
+      enemies: [[1000, 522, 300], [1700, 522, 350], [2400, 522, 250]],
+      seeds: [[430, 380], [790, 420], [1080, 350], [1440, 405], [1770, 360], [2200, 400], [2500, 505], [2600, 505]],
+      goal: [2790, 500] },
+
+    { name: "Skogen", sky: ["#89c4a4", "#dcedc1"], hills: "#4d7c5a", plat: ["#5d4037", "#689f38"], width: 3100,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 550, 60, 0], [700, 560, 350, 60, 0], [1200, 560, 300, 60, 0], [1650, 480, 200, 20, 2],
+        [1930, 560, 400, 60, 0], [2470, 560, 630, 60, 0],
+        [550, 450, 90, 20, 2], [880, 440, 90, 20, 2], [1090, 400, 90, 20, 2],
+        [1550, 430, 90, 20, 2], [2420, 450, 110, 20, 2], [2100, 420, 100, 20, 2]
+      ],
+      enemies: [[800, 522, 200], [1300, 522, 180], [2050, 522, 250], [2600, 522, 300]],
+      seeds: [[580, 400], [910, 390], [1120, 350], [1580, 380], [1700, 420], [2140, 370], [2460, 400], [2800, 505], [2950, 505]],
+      goal: [3000, 500] },
+
+    { name: "Nattens trädgård", sky: ["#1b2740", "#2d3a55"], hills: "#26333c", plat: ["#3e2f23", "#4e8c3a"], dark: true, width: 3300,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 450, 60, 0], [600, 520, 180, 20, 2], [880, 470, 160, 20, 2], [1180, 560, 350, 60, 0],
+        [1620, 500, 140, 20, 2], [1840, 430, 140, 20, 2], [2060, 560, 450, 60, 0], [2620, 490, 150, 20, 2],
+        [2880, 420, 150, 20, 2], [3100, 560, 200, 60, 0],
+        [300, 450, 100, 20, 2], [1500, 420, 110, 20, 2]
+      ],
+      enemies: [[700, 482, 140], [1250, 522, 250], [2150, 522, 300], [2700, 452, 120]],
+      seeds: [[330, 400], [650, 460], [910, 410], [1230, 505], [1650, 440], [1870, 370], [2120, 505], [2650, 430], [2910, 360], [3170, 505]],
+      goal: [3240, 500] },
+
+    { name: "Regnkullen", sky: ["#8ea6c9", "#c5d8ec"], hills: "#5f7a63", plat: ["#4e342e", "#7cb342"], width: 3400,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 400, 60, 0], [550, 560, 250, 60, 0], [950, 500, 130, 20, 2], [1170, 440, 130, 20, 2],
+        [1390, 560, 300, 60, 0], [1780, 480, 130, 20, 2], [2000, 400, 130, 20, 2], [2220, 560, 400, 60, 0],
+        [2700, 470, 130, 20, 2], [2920, 380, 130, 20, 2], [3140, 560, 260, 60, 0],
+        [850, 560, 100, 20, 2]
+      ],
+      enemies: [[600, 522, 180], [1450, 522, 200], [2300, 522, 280], [3170, 522, 200]],
+      seeds: [[980, 440], [1200, 380], [1480, 505], [1810, 420], [2030, 340], [2270, 505], [2730, 410], [2950, 320], [3200, 505], [3300, 505]],
+      goal: [3330, 500] },
+
+    { name: "Stormträdgården", sky: ["#2d3a55", "#89a6c9"], hills: "#3d5a4e", plat: ["#3e2723", "#558b2f"], dark: true, width: 3800,
+      spawn: [70, 480],
+      platforms: [
+        [0, 560, 350, 60, 0], [500, 520, 110, 20, 2], [690, 460, 110, 20, 2], [880, 400, 110, 20, 2],
+        [1070, 560, 280, 60, 0], [1420, 500, 110, 20, 2], [1610, 430, 110, 20, 2], [1800, 560, 300, 60, 0],
+        [2150, 480, 100, 20, 2], [2290, 390, 100, 20, 2], [2430, 500, 100, 20, 2], [2600, 560, 350, 60, 0],
+        [3020, 460, 110, 20, 2], [3200, 380, 110, 20, 2], [3380, 560, 420, 60, 0]
+      ],
+      enemies: [[1130, 522, 200], [1850, 522, 230], [2650, 522, 280], [3420, 522, 320], [730, 422, 80]],
+      seeds: [[530, 460], [720, 400], [910, 340], [1110, 505], [1450, 440], [1640, 370], [1880, 505], [2180, 420], [2320, 330], [2460, 440], [2700, 505], [3050, 400], [3230, 320], [3480, 505]],
+      goal: [3720, 500] }
+  ];
+
+  // ================= SPEL-STILLSTÅND =================
+  var SAVE_KEY = "knoppens_arentyr_v1";
+  var save = { unlocked: 1, seeds: {} };
+  try { var raw = localStorage.getItem(SAVE_KEY); if (raw) { var s = JSON.parse(raw); if (s && s.unlocked) save = s; } } catch (e) {}
+  function persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+
+  var state = "menu"; // menu | play | clear | done
+  var levelIdx = 0;
+  var hearts = 3;
+  var camX = 0;
+  var particles = [];
+  var clearT = 0;
+
+  var P = null; // spelaren
+  var enemies = [], seedsArr = [], platforms = [], goal = null;
+  var levelW = 0, levelTheme = null;
+  var collectedThisRun = 0;
+
+  var G = 2300, MOVE = 265, JUMP_V = 800;
+
+  function resetLevel(i) {
+    levelIdx = i;
+    var L = LEVELS[i];
+    platforms = L.platforms.map(function (p) { return { x: p[0], y: p[1], w: p[2], h: p[3], t: p[4] }; });
+    enemies = L.enemies.map(function (e) {
+      return { x: e[0], y: e[1], w: 34, h: 38, x0: e[0], patrol: e[2], vx: 55, alive: true, squash: 0, face: 1 };
+    });
+    seedsArr = L.seeds.map(function (s) { return { x: s[0], y: s[1], taken: false, spin: Math.random() * 6 }; });
+    goal = { x: L.goal[0], y: L.goal[1], w: 40, h: 60 };
+    levelW = L.width;
+    levelTheme = L;
+    hearts = 3;
+    collectedThisRun = 0;
+    spawnPlayer();
+    state = "play";
+  }
+
+  function spawnPlayer() {
+    var sp = LEVELS[levelIdx].spawn;
+    P = { x: sp[0], y: sp[1], w: 36, h: 40, vx: 0, vy: 0, onGround: false, face: 1,
+          coyote: 0, buffer: 0, walkT: 0, hurtT: 0, jumpHold: false };
+    camX = Math.max(0, P.x - viewW() * 0.35);
+  }
+
+  function viewW() { return W / SCALE; }
+
+  // ================= FYSIK =================
+  function aabb(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  function update(dt) {
+    if (state === "menu" || state === "done") { camX += dt * 18; return; }
+    if (state === "clear") { clearT += dt; if (clearT > 1.6) { var nx = levelIdx + 1; if (nx < LEVELS.length) { resetLevel(nx); } else { state = "done"; } } return; }
+
+    // inmatning
+    var left = input.left || kb.left;
+    var right = input.right || kb.right;
+    var jumpHeld = input.jump || kb.jump;
+
+    if (input.jumpPressed) { P.buffer = 0.12; input.jumpPressed = false; }
+    P.buffer = Math.max(0, P.buffer - dt);
+    P.coyote = Math.max(0, P.coyote - dt);
+    P.hurtT = Math.max(0, P.hurtT - dt);
+
+    var dir = (right ? 1 : 0) - (left ? 1 : 0);
+    if (dir !== 0) { P.vx = MOVE * dir; P.face = dir; P.walkT += dt * 11; }
+    else { P.vx = 0; P.walkT = 0; }
+
+    // hopp: buffer + coyote + variabel höjd
+    if (P.buffer > 0 && P.coyote > 0) {
+      P.vy = -JUMP_V; P.onGround = false; P.coyote = 0; P.buffer = 0; P.jumpHold = true;
+      sJump();
+      dust(P.x + P.w / 2, P.y + P.h, 5);
+    }
+    if (!jumpHeld && P.jumpHold) {
+      if (P.vy < -320) P.vy = -320;
+      P.jumpHold = false;
+    }
+
+    P.vy += G * dt;
+    if (P.vy > 1400) P.vy = 1400;
+
+    // X-led
+    P.x += P.vx * dt;
+    for (var i = 0; i < platforms.length; i++) {
+      var pf = platforms[i];
+      if (aabb(P, pf)) {
+        if (P.x + P.w / 2 < pf.x + pf.w / 2) P.x = pf.x - P.w;
+        else P.x = pf.x + pf.w;
+      }
+    }
+    P.x = Math.max(0, Math.min(P.x, levelW - P.w));
+
+    // Y-led
+    P.y += P.vy * dt;
+    P.onGround = false;
+    for (var j = 0; j < platforms.length; j++) {
+      var pl = platforms[j];
+      if (aabb(P, pl)) {
+        if (P.vy > 0 && P.y + P.h - P.vy * dt <= pl.y + 4) {
+          P.y = pl.y - P.h; P.vy = 0; P.onGround = true; P.coyote = 0.1;
+          P.jumpHold = false;
+        } else if (P.vy < 0 && P.y >= pl.y + pl.h - 8) {
+          P.y = pl.y + pl.h; P.vy = 0;
+        }
+      }
+    }
+
+    // ramla ut
+    if (P.y > VIEW_H + 160) { hurt(true); }
+
+    // fröer
+    for (var s = 0; s < seedsArr.length; s++) {
+      var sd = seedsArr[s];
+      sd.spin += dt * 5;
+      if (!sd.taken) {
+        var box = { x: sd.x - 11, y: sd.y - 11, w: 22, h: 22 };
+        if (aabb(P, box)) {
+          sd.taken = true; collectedThisRun++; sSeed();
+          sparkle(sd.x, sd.y, 7);
+        }
+      }
+    }
+
+    // fiender
+    for (var e = 0; e < enemies.length; e++) {
+      var en = enemies[e];
+      if (!en.alive) { en.squash += dt; continue; }
+      en.x += en.vx * dt * en.face;
+      if (en.x < en.x0) { en.x = en.x0; en.face = 1; }
+      if (en.x > en.x0 + en.patrol) { en.x = en.x0 + en.patrol; en.face = -1; }
+      if (aabb(P, en) && P.hurtT <= 0) {
+        if (P.vy > 120 && P.y + P.h - en.y < 22) {
+          en.alive = false; en.squash = 0; P.vy = -520; sStomp();
+          dust(en.x + en.w / 2, en.y + en.h, 8);
+        } else {
+          hurt(false);
+        }
+      }
+    }
+
+    // mål
+    if (goal && aabb(P, goal) && state === "play") {
+      sGoal();
+      state = "clear"; clearT = 0;
+      var total = seedsArr.length;
+      var key = "lvl" + levelIdx;
+      if (!save.seeds[key] || collectedThisRun > save.seeds[key]) save.seeds[key] = collectedThisRun;
+      save.unlocked = Math.max(save.unlocked, Math.min(LEVELS.length, levelIdx + 2));
+      persist();
+      sparkle(goal.x + goal.w / 2, goal.y + 10, 24);
+    }
+
+    // kamera
+    var target = P.x - viewW() * 0.38;
+    camX += (Math.max(0, Math.min(target, levelW - viewW())) - camX) * Math.min(1, dt * 6);
+
+    // partiklar
+    for (var p = particles.length - 1; p >= 0; p--) {
+      var pt = particles[p];
+      pt.life -= dt;
+      if (pt.life <= 0) { particles.splice(p, 1); continue; }
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += pt.grav * dt;
+    }
+  }
+
+  function hurt(fell) {
+    hearts--;
+    sHurt();
+    if (hearts <= 0) {
+      resetLevel(levelIdx);
+    } else {
+      spawnPlayer();
+      P.hurtT = 1.2;
+    }
+  }
+
+  function dust(x, y, n) {
+    for (var i = 0; i < n; i++) {
+      particles.push({ x: x, y: y, vx: (Math.random() - .5) * 120, vy: -Math.random() * 80, grav: 300,
+                       life: .4 + Math.random() * .3, max: .7, r: 2 + Math.random() * 3, col: "rgba(255,255,255,.55)" });
+    }
+  }
+  function sparkle(x, y, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2, s = 60 + Math.random() * 160;
+      particles.push({ x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, grav: 120,
+                       life: .5 + Math.random() * .4, max: .9, r: 2 + Math.random() * 2.5, col: "#ffd54f" });
+    }
+  }
+
+  // ================= RITNING =================
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  var bgScroll = 0;
+
+  function draw() {
+    ctx.save();
+    ctx.scale(SCALE, SCALE);
+    var vw = viewW(), vh = VIEW_H;
+    var L = levelTheme || LEVELS[0];
+    if (state === "menu" || state === "done") L = LEVELS[Math.floor(bgScroll / 400) % LEVELS.length];
+
+    // himmel
+    var g = ctx.createLinearGradient(0, 0, 0, vh);
+    g.addColorStop(0, L.sky[0]); g.addColorStop(1, L.sky[1]);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, vw, vh);
+
+    // kullar (parallax)
+    var off = -(camX * 0.25) % 260;
+    ctx.fillStyle = L.hills;
+    for (var x = off - 260; x < vw + 260; x += 260) {
+      ctx.beginPath();
+      ctx.moveTo(x, vh);
+      ctx.quadraticCurveTo(x + 130, vh - 220, x + 260, vh);
+      ctx.fill();
+    }
+    // bakplan 2
+    ctx.fillStyle = "rgba(255,255,255,.10)";
+    var off2 = -(camX * 0.12) % 420;
+    for (var x2 = off2 - 420; x2 < vw + 420; x2 += 420) {
+      ctx.beginPath();
+      ctx.moveTo(x2, vh);
+      ctx.quadraticCurveTo(x2 + 210, vh - 300, x2 + 420, vh);
+      ctx.fill();
+    }
+
+    if (state === "menu" || state === "done") { drawMenu(vw, vh); ctx.restore(); return; }
+
+    ctx.save();
+    ctx.translate(-camX, 0);
+
+    // plattformar
+    for (var i = 0; i < platforms.length; i++) {
+      var p = platforms[i];
+      ctx.fillStyle = L.plat[0];
+      rr(p.x, p.y, p.w, p.h, p.t === 0 ? 0 : 6); ctx.fill();
+      ctx.fillStyle = L.plat[1];
+      if (p.t === 0) { rr(p.x, p.y, p.w, Math.min(16, p.h), 0); ctx.fill(); }
+      else { rr(p.x, p.y, p.w, 10, 6); ctx.fill(); }
+      // gräsdetaljer
+      if (p.t === 0 && camX - 60 < p.x + p.w && p.x < camX + vw + 60) {
+        ctx.fillStyle = "rgba(0,0,0,.12)";
+        for (var gx = p.x + 14; gx < p.x + p.w - 10; gx += 46) ctx.fillRect(gx, p.y + 20, 5, 3);
+      }
+    }
+
+    // fröer (snurrande blommfrön)
+    for (var s = 0; s < seedsArr.length; s++) {
+      var sd = seedsArr[s];
+      if (sd.taken) continue;
+      var sc = Math.abs(Math.cos(sd.spin)) * 8 + 3;
+      ctx.save();
+      ctx.shadowColor = "#ffd54f"; ctx.shadowBlur = 8;
+      ctx.fillStyle = "#ffd54f";
+      ctx.beginPath();
+      ctx.ellipse(sd.x, sd.y, sc, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = "rgba(255,255,255,.55)";
+      ctx.beginPath();
+      ctx.ellipse(sd.x, sd.y, sc * .35, 2.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ogräs-fiender
+    for (var e = 0; e < enemies.length; e++) {
+      var en = enemies[e];
+      if (!en.alive) {
+        if (en.squash < 0.5) {
+          ctx.fillStyle = "rgba(93,120,60,.8)";
+          rr(en.x + 4, en.y + en.h - 12, en.w - 8, 12, 6); ctx.fill();
+        }
+        continue;
+      }
+      var wob = Math.sin(en.x * 0.08) * 2;
+      ctx.save();
+      ctx.translate(en.x + en.w / 2, en.y + en.h);
+      // kropp
+      ctx.fillStyle = "#5d8c3a";
+      ctx.beginPath();
+      ctx.moveTo(-en.w / 2, 0);
+      ctx.quadraticCurveTo(-en.w / 2 - 4, -en.h + wob, 0, -en.h + wob);
+      ctx.quadraticCurveTo(en.w / 2 + 4, -en.h + wob, en.w / 2, 0);
+      ctx.closePath(); ctx.fill();
+      // taggar
+      ctx.strokeStyle = "#3f6b28"; ctx.lineWidth = 2;
+      for (var sx = -2; sx <= 2; sx++) {
+        ctx.beginPath();
+        ctx.moveTo(sx * 7, -en.h + 10 + wob);
+        ctx.lineTo(sx * 7 + 3, -en.h + 1 + wob);
+        ctx.stroke();
+      }
+      // arga ögon
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(-6 + en.face * 2, -en.h + 16 + wob, 4.5, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(7 + en.face * 2, -en.h + 16 + wob, 4.5, 0, 7); ctx.fill();
+      ctx.fillStyle = "#222";
+      ctx.beginPath(); ctx.arc(-6 + en.face * 3.5, -en.h + 16 + wob, 2, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(7 + en.face * 3.5, -en.h + 16 + wob, 2, 0, 7); ctx.fill();
+      // arga ögonbryn
+      ctx.strokeStyle = "#2c3e17"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(-11, -en.h + 9 + wob); ctx.lineTo(-2, -en.h + 12 + wob); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(12, -en.h + 9 + wob); ctx.lineTo(3, -en.h + 12 + wob); ctx.stroke();
+      ctx.restore();
+    }
+
+    // mål: gyllene blomsterpokal
+    if (goal) {
+      var gx = goal.x + goal.w / 2, gy = goal.y + goal.h;
+      var puls = 1 + Math.sin(performance.now() * 0.004) * 0.06;
+      ctx.save();
+      ctx.translate(gx, gy);
+      ctx.scale(puls, puls);
+      ctx.shadowColor = "#ffd54f"; ctx.shadowBlur = 20;
+      // kruka
+      ctx.fillStyle = "#f9a825";
+      ctx.beginPath();
+      ctx.moveTo(-16, -14); ctx.lineTo(16, -14); ctx.lineTo(11, 0); ctx.lineTo(-11, 0); ctx.closePath(); ctx.fill();
+      // blomma
+      ctx.fillStyle = "#fdd835";
+      for (var a = 0; a < 6; a++) {
+        var an = a / 6 * Math.PI * 2;
+        ctx.beginPath();
+        ctx.ellipse(Math.cos(an) * 9, -32 + Math.sin(an) * 9, 7, 7, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#8d6e63";
+      ctx.beginPath(); ctx.arc(0, -32, 5.5, 0, Math.PI * 2); ctx.fill();
+      // stjälk
+      ctx.strokeStyle = "#558b2f"; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(0, -14); ctx.lineTo(0, -24); ctx.stroke();
+      ctx.restore();
+    }
+
+    // partiklar
+    for (var q = 0; q < particles.length; q++) {
+      var pt = particles[q];
+      ctx.globalAlpha = Math.max(0, pt.life / pt.max);
+      ctx.fillStyle = pt.col;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Knoppen!
+    if (P) drawKnoppen(P);
+
+    ctx.restore(); // kamera
+
+    drawHUD(vw, vh);
+
+    if (state === "clear") {
+      ctx.fillStyle = "rgba(20,26,51,.55)";
+      ctx.fillRect(0, 0, vw, vh);
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fff";
+      ctx.font = "900 " + Math.min(vw * 0.12, 52) + "px system-ui, sans-serif";
+      ctx.fillText("Bana klar! 🌟", vw / 2, vh * 0.4);
+      ctx.font = "700 " + Math.min(vw * 0.05, 22) + "px system-ui, sans-serif";
+      ctx.fillText("Fröer: " + collectedThisRun + " / " + seedsArr.length, vw / 2, vh * 0.4 + 50);
+      ctx.fillText("Hjärtan kvar: " + hearts, vw / 2, vh * 0.4 + 80);
+    }
+    ctx.restore();
+  }
+
+  // Knoppen ritad i canvas: grön knopp med blad, rosa blomma, förkläde
+  function drawKnoppen(p) {
+    var cx = p.x + p.w / 2, by = p.y + p.h; // bas
+    var walkBob = p.onGround && p.vx !== 0 ? Math.abs(Math.sin(p.walkT)) * 3 : 0;
+    var squash = p.onGround ? 0 : (p.vy < 0 ? -0.08 : 0.10);
+    var bodyR = 19;
+    if (p.hurtT > 0 && Math.floor(p.hurtT * 12) % 2 === 0) ctx.globalAlpha = 0.35;
+
+    ctx.save();
+    ctx.translate(cx, by - walkBob);
+    ctx.scale(p.face, 1);
+    ctx.scale(1 + squash * 0.5, 1 - squash);
+
+    // skugga
+    ctx.fillStyle = "rgba(0,0,0,.18)";
+    ctx.beginPath(); ctx.ellipse(0, walkBob + 2 - squash * 0, 16, 5, 0, 0, Math.PI * 2); ctx.fill();
+
+    // fötter
+    var step = p.onGround && p.vx !== 0 ? Math.sin(p.walkT) * 5 : 0;
+    ctx.fillStyle = "#7cb133";
+    rr(-13 + step, -8, 11, 9, 4); ctx.fill();
+    rr(2 - step, -8, 11, 9, 4); ctx.fill();
+
+    // kropp
+    var bodyY = -10 - bodyR;
+    ctx.fillStyle = "#99d24d";
+    ctx.beginPath(); ctx.arc(0, bodyY, bodyR, 0, Math.PI * 2); ctx.fill();
+    // skuggsida
+    ctx.fillStyle = "rgba(104,159,42,.45)";
+    ctx.beginPath(); ctx.arc(-4, bodyY + 2, bodyR, Math.PI * 0.25, Math.PI * 1.05); ctx.fill();
+    // kindlyslar
+    ctx.fillStyle = "rgba(244,156,156,.8)";
+    ctx.beginPath(); ctx.arc(-8, bodyY + 7, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(10, bodyY + 7, 3.5, 0, Math.PI * 2); ctx.fill();
+    // ögon
+    ctx.fillStyle = "#231713";
+    ctx.beginPath(); ctx.arc(1, bodyY - 2, 3.1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(11, bodyY - 2, 3.1, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(2, bodyY - 3, 1.1, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(12, bodyY - 3, 1.1, 0, Math.PI * 2); ctx.fill();
+    // leende mun
+    ctx.strokeStyle = "#231713"; ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.arc(6, bodyY + 4, 4.5, 0.15, Math.PI - 0.15); ctx.stroke();
+
+    // förkläde
+    ctx.fillStyle = "#6a4630";
+    rr(-9, bodyY + 10, 18, 14, 3); ctx.fill();
+    ctx.strokeStyle = "#6a4630"; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(-7, bodyY + 10); ctx.lineTo(-4, bodyY + 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(7, bodyY + 10); ctx.lineTo(4, bodyY + 2); ctx.stroke();
+
+    // blad på huvudet
+    ctx.strokeStyle = "#5a8f28"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-4, bodyY - bodyR + 2); ctx.quadraticCurveTo(-8, bodyY - bodyR - 8, -13, bodyY - bodyR - 12); ctx.stroke();
+    ctx.fillStyle = "#83b737";
+    ctx.beginPath(); ctx.ellipse(-14, bodyY - bodyR - 13, 5.5, 3, -0.6, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(-19, bodyY - bodyR - 10, 4.5, 2.6, -1.1, 0, Math.PI * 2); ctx.fill();
+    // rosa blomknopp
+    ctx.strokeStyle = "#5a8f28"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(4, bodyY - bodyR + 2); ctx.quadraticCurveTo(8, bodyY - bodyR - 6, 12, bodyY - bodyR - 11); ctx.stroke();
+    ctx.fillStyle = "#ec6e85";
+    ctx.beginPath(); ctx.ellipse(13, bodyY - bodyR - 14, 6, 7.5, 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#f497a9";
+    ctx.beginPath(); ctx.ellipse(11, bodyY - bodyR - 17, 3.5, 4.5, 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#7cb133";
+    ctx.beginPath(); ctx.ellipse(8, bodyY - bodyR - 9, 4, 2.5, 0.6, 0, Math.PI * 2); ctx.fill();
+
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHUD(vw, vh) {
+    var pad = 16;
+    ctx.textBaseline = "top";
+    ctx.textAlign = "left";
+    // nivånamn
+    ctx.font = "800 16px system-ui, sans-serif";
+    ctx.fillStyle = "rgba(0,0,0,.35)";
+    rr(pad - 6, pad - 6, 150, 30, 15); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.fillText((levelIdx + 1) + " · " + (levelTheme ? levelTheme.name : ""), pad, pad);
+
+    // fröer
+    ctx.textAlign = "right";
+    ctx.fillStyle = "rgba(0,0,0,.35)";
+    rr(vw - pad - 110, pad - 6, 116, 30, 15); ctx.fill();
+    ctx.fillStyle = "#ffd54f";
+    ctx.font = "800 15px system-ui, sans-serif";
+    ctx.fillText("🌱 " + collectedThisRun + "/" + seedsArr.length, vw - pad, pad);
+
+    // hjärtan
+    ctx.textAlign = "center";
+    var hx = vw / 2;
+    ctx.font = "700 18px system-ui, sans-serif";
+    var heartsStr = "";
+    for (var hI = 0; hI < 3; hI++) heartsStr += hI < hearts ? "❤️" : "🖤";
+    ctx.fillStyle = "rgba(0,0,0,.35)";
+    rr(hx - 52, pad - 8, 104, 34, 17); ctx.fill();
+    ctx.font = "700 14px system-ui, sans-serif";
+    ctx.fillStyle = "#fff";
+    ctx.fillText(heartsStr, hx, pad + 2);
+  }
+
+  function drawMenu(vw, vh) {
+    menuBtns.length = 0;
+    ctx.textAlign = "center";
+    // Knoppen stor i mitten
+    var demoP = { x: vw / 2 - 18, y: vh * 0.42 - 46, w: 36, h: 40, vx: 0, onGround: true, vy: 0, face: 1, walkT: 0, hurtT: 0 };
+    var bob = Math.sin(performance.now() * 0.002) * 6;
+    demoP.y += bob;
+    // enkel mark
+    ctx.fillStyle = "#6d4c41";
+    rr(vw * 0.2, vh * 0.42 + 60, vw * 0.6, 14, 7); ctx.fill();
+    ctx.fillStyle = "#8bc34a";
+    rr(vw * 0.2, vh * 0.42 + 60, vw * 0.6, 6, 3); ctx.fill();
+    drawKnoppen(demoP);
+
+    ctx.fillStyle = "#1f3d2b";
+    ctx.font = "900 " + Math.min(vw * 0.13, 56) + "px system-ui, sans-serif";
+    ctx.save();
+    ctx.shadowColor = "rgba(255,255,255,.8)"; ctx.shadowBlur = 16;
+    ctx.fillText("Knoppens Äventyr", vw / 2, vh * 0.16);
+    ctx.restore();
+
+    if (state === "done") {
+      ctx.fillStyle = "#1f3d2b";
+      ctx.font = "800 " + Math.min(vw * 0.05, 22) + "px system-ui, sans-serif";
+      ctx.fillText("🎉 Alla banor klara — Knoppen är stolt! 🎉", vw / 2, vh * 0.58);
+    }
+
+    var pulse = 0.55 + 0.45 * Math.sin(performance.now() * 0.003);
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "#1f3d2b";
+    ctx.font = "800 " + Math.min(vw * 0.045, 20) + "px system-ui, sans-serif";
+    ctx.fillText("Tryck på en bana nedan", vw / 2, vh * 0.62);
+    ctx.globalAlpha = 1;
+
+    // bana-knappar
+    var n = LEVELS.length;
+    var bw = Math.min(150, (vw - 60) / n - 12), bh = 54;
+    var totalW = n * bw + (n - 1) * 12;
+    var x0 = (vw - totalW) / 2, y0 = vh * 0.72;
+    for (var i = 0; i < n; i++) {
+      var unlocked = i < save.unlocked;
+      var bx = x0 + i * (bw + 12);
+      menuBtns.push({ x: bx, y: y0, w: bw, h: bh, idx: i });
+      ctx.fillStyle = unlocked ? "#2e7d32" : "rgba(0,0,0,.28)";
+      rr(bx, y0, bw, bh, 12); ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "900 20px system-ui, sans-serif";
+      ctx.fillText(String(i + 1), bx + bw / 2, y0 + 6);
+      ctx.font = "600 9px system-ui, sans-serif";
+      if (unlocked) {
+        ctx.fillText(LEVELS[i].name, bx + bw / 2, y0 + 28);
+        var got = save.seeds["lvl" + i];
+        ctx.fillStyle = "#ffd54f";
+        ctx.fillText(got ? "🌱 " + got : "🌱 0", bx + bw / 2, y0 + 40);
+      } else {
+        ctx.fillStyle = "rgba(255,255,255,.6)";
+        ctx.fillText("🔒", bx + bw / 2, y0 + 30);
+      }
+    }
+    ctx.fillStyle = "rgba(31,61,43,.75)";
+    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.fillText("◀ ▶ spring · HOPPA = hoppa · knäck ogräset genom att hoppa på det!", vw / 2, vh * 0.92);
+  }
+
+  // meny-knappar (fylls i drawMenu, används vid input)
+  var menuBtns = [];
+
+  window.addEventListener("pointerdown", function (e) {
+    if (state === "menu" || state === "done") {
+      var x = e.clientX / SCALE, y = e.clientY / SCALE;
+      for (var i = 0; i < menuBtns.length; i++) {
+        var b = menuBtns[i];
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          if (b.idx < save.unlocked) { resetLevel(b.idx); }
+          break;
+        }
+      }
+    }
+  });
+
+  // ================= LOOP =================
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  resize();
+  requestAnimationFrame(frame);
+
+  // Test-krokar
+  window.__test = {
+    get state() { return state; },
+    get errors() { return window.__errors; },
+    get player() { return P; },
+    get hearts() { return hearts; },
+    get collected() { return collectedThisRun; },
+    get enemyPositions() { return enemies.map(function (e) { return { x: e.x, alive: e.alive }; }); },
+    get unlocked() { return save.unlocked; },
+    startLevel: function (i) { resetLevel(i); },
+    setInput: function (name, val) {
+      if (name === "jumpPressed") { input.jumpPressed = true; return; }
+      input[name] = val;
+      if (name === "jump") kb.jump = val;
+      if (name === "left") kb.left = val;
+      if (name === "right") kb.right = val;
+    },
+    resetSave: function () { save = { unlocked: 1, seeds: {} }; persist(); }
+  };
+
+})();
+</script>
+</body>
+</html>

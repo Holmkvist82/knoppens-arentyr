@@ -1,0 +1,8 @@
+{
+  "name": "knoppens-arentyr",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Knoppens \u00c4ventyr \u2013 platformsspel med Knoppen",
+  "dependencies": { "@capacitor/core": "^7.0.0" },
+  "devDependencies": { "@capacitor/cli": "^7.0.0", "@capacitor/android": "^7.0.0" }
+}
